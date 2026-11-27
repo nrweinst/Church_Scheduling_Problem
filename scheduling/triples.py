@@ -22,18 +22,30 @@ def load_needs():
     return needs
 
 
+def _col(f, prefix):
+    """The form's column whose header starts with `prefix` (headers are long and shift)."""
+    hits = [c for c in f.columns if c.startswith(prefix)]
+    if len(hits) != 1:
+        raise KeyError(f"expected exactly one form column starting {prefix!r}, got {hits}")
+    return f[hits[0]]
+
+
 def load_people():
     f = pd.read_csv(config.FORM)
+    # free text where people name who they want to work with (two columns)
+    together = (f["Samen met"].fillna("").astype(str) + " "
+                + f["Samen met 2"].fillna("").astype(str)).str.strip()
     return pd.DataFrame({
         "person_id": f.index,
         "name": f["Voornaam"].str.strip() + " " + f["Achternaam"].str.strip(),
         "age": f["Leeftijd"],
-        "form_blocks": f.iloc[:, 10].fillna("").map(
+        "email": f["E-mail"].fillna("").astype(str).str.lower().str.strip(),
+        "form_blocks": _col(f, "Ik ben beschikbaar op 25 december").fillna("").map(
             lambda s: {int(n) for n in re.findall(r"BLOK (\d+)", s)}),
-        "tasks": f.iloc[:, 11].fillna("").map(
+        "tasks": _col(f, "Ik wil één of meer van de volgende taken").fillna("").map(
             lambda s: {t.strip() for t in s.split(",") if t.strip()}),
-        "together_with": f["Samen met"].fillna("").astype(str),
-        "submitted": pd.to_datetime(f["Tijdstempel"]),
+        "together_with": together,
+        "submitted": f.index,  # no timestamp column any more: sheet row order = submission order
     })
 
 

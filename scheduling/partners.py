@@ -11,6 +11,8 @@ from rapidfuzz import fuzz
 
 from . import config
 
+EMAIL = re.compile(r"[\w.+-]+\s*@\s*[\w.-]+")
+EMAIL_THRESHOLD = 92  # emails are typed with typos too ("hotmail.con"), but are less ambiguous
 # "A of B" / "A or B" / "A/B": the person gave alternatives, not a firm group.
 ALTERNATIVE = re.compile(r"\bof\b|/|\bor\b", re.IGNORECASE)
 
@@ -36,8 +38,23 @@ def match_partners(people):
             if score >= config.MATCH_THRESHOLD:
                 rows.append((p.person_id, p.name, c.person_id, c.name, round(score, 1),
                              bool(ALTERNATIVE.search(p.together_with)), p.together_with))
+
+    # people who typed someone's e-mail address instead of a name
+    by_email = people[people.email.str.contains("@")]
+    for p in people[people.together_with.str.strip() != ""].itertuples():
+        for raw in EMAIL.findall(p.together_with):
+            raw = re.sub(r"\s+", "", raw).lower()
+            for c in by_email.itertuples():
+                # skip self and anyone sharing the person's own address (family inbox)
+                if c.person_id == p.person_id or c.email == p.email:
+                    continue
+                score = fuzz.ratio(raw, c.email)
+                if score >= EMAIL_THRESHOLD:
+                    rows.append((p.person_id, p.name, c.person_id, c.name, round(score, 1),
+                                 bool(ALTERNATIVE.search(p.together_with)), p.together_with))
     m = pd.DataFrame(rows, columns=["person_id", "name", "partner_id", "partner_name",
                                     "score", "is_alternative", "raw_text"])
+    m = m.sort_values("score", ascending=False)         .drop_duplicates(["person_id", "partner_id"]).sort_values("person_id")
     m["use"] = ~m.is_alternative
     m["needs_review"] = m.score < config.REVIEW_BELOW
     unmatched = people[(people.together_with.str.strip() != "")

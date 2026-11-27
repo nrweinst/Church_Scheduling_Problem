@@ -53,6 +53,8 @@ def metrics(model, assignments, coverage, pairs):
         "pairs_total": len(pairs),
         "pairs_with_no_common_option": int((pairs.common_options == 0).sum()),
         "people_with_2plus_disciplines": int(round(sum(v.value() for v in model.variety.values()))),
+        "people_with_3plus_shifts": int((assignments.groupby("person_id").size() >= 3).sum()),
+        "load_penalty": int(round(sum(v.value() for v in model.extra.values()))),
     }
 
 

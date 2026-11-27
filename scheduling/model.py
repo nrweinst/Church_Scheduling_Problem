@@ -14,6 +14,8 @@ class Model:
     block_max[b]    worst shortfall over all tasks in block b
     y[a,b,nt,k]     1 if paired people a and b both work need row nt in block k
     variety[p]      1 if person p works 2+ different disciplines
+    extra[p,k]      shifts person p works beyond k (k = 1..3); summed, this is a
+                    convex load penalty: 2 shifts cost 1, 3 cost 3, 4 cost 6
     """
 
     def __init__(self, triples, needs, pairs):
@@ -87,6 +89,16 @@ class Model:
             self.variety[p] = pulp.LpVariable(f"variety_{p}", 0, 1)
             self.prob += self.variety[p] <= pulp.lpSum(z.values()) - 1
 
+        # load balance (soft, last tiebreak): among equally good schedules, prefer
+        # spreading shifts over more people instead of piling them on a few.
+        self.extra = {}
+        for p in triples.person_id.unique():
+            worked = pulp.lpSum(self.x[i] for blk in range(1, last + 1)
+                                for i in by_person_block.get((p, blk), []))
+            for k in range(1, last):
+                self.extra[(p, k)] = pulp.LpVariable(f"extra_{p}_{k}", 0)
+                self.prob += self.extra[(p, k)] >= worked - k
+
     # objective pieces
     def sum_block_max(self):
         return pulp.lpSum(self.block_max.values())
@@ -100,10 +112,14 @@ class Model:
     def variety_people(self):
         return pulp.lpSum(self.variety.values())
 
-    def solve(self, objective):
+    def load_penalty(self):
+        return pulp.lpSum(self.extra.values())
+
+    def solve(self, objective, gap_abs=None):
         self.prob.setObjective(objective)
         status = self.prob.solve(pulp.PULP_CBC_CMD(
-            msg=False, timeLimit=config.SOLVER_TIME_LIMIT, gapRel=0))
+            msg=False, timeLimit=config.SOLVER_TIME_LIMIT, gapRel=0,
+            gapAbs=gap_abs))
         if pulp.LpStatus[status] != "Optimal":
             raise RuntimeError(f"solver status: {pulp.LpStatus[status]}")
         return pulp.value(objective)
@@ -115,13 +131,18 @@ def solve_scenario(triples, needs, pairs, spec):
     if spec["type"] == "lexicographic":
         # each stage is fixed (with a tiny tolerance) before the next is optimised
         stages = [(m.sum_block_max(), "min"), (m.total_short(), "min"),
-                  (m.paired_shifts(), "max"), (m.variety_people(), "max")]
+                  (m.paired_shifts(), "max"), (m.variety_people(), "max"),
+                  (m.load_penalty(), "min")]
         for expr, sense in stages:
-            best = m.solve(expr if sense == "min" else -expr)
+            # every stage objective is a whole number, so a gap below 1 is still exact
+            # (and avoids minutes spent proving optimality)
+            best = m.solve(expr if sense == "min" else -expr, gap_abs=0.99)
             best = best if sense == "min" else -best
             m.prob += (expr <= best + 1e-6) if sense == "min" else (expr >= best - 1e-6)
     else:
         m.solve(spec["w_max"] * m.sum_block_max() + spec["w_total"] * m.total_short()
                 - spec["w_pair"] * m.paired_shifts()
-                - spec["w_variety"] * m.variety_people())
+                - spec["w_variety"] * m.variety_people()
+                + spec["w_balance"] * m.load_penalty(),
+                gap_abs=0.5)    # within 0.5 of optimal; closing further takes minutes
     return m
