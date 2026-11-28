@@ -2,6 +2,7 @@
 import io
 
 import pandas as pd
+from openpyxl.styles import Font
 
 from .triples import task_slots
 
@@ -196,7 +197,6 @@ def to_csv(df):
 
 def to_xlsx(sheets):
     """{sheet name: DataFrame} -> an Excel file, with readable column widths."""
-    from openpyxl.styles import Font
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         for name, df in sheets.items():

@@ -20,8 +20,8 @@ CHOOSE = "choose…"            # an undecided pair on the review screen
 TASK_COLUMN = {"Task": st.column_config.TextColumn(width="medium", pinned=True)}
 
 
-@st.cache_resource
 def get_source():
+    """Not cached, so that newly saved secrets take effect straight away."""
     try:
         secrets = dict(st.secrets)
     except FileNotFoundError:          # no secrets file at all
@@ -33,8 +33,15 @@ def get_source():
             from scheduling.local_secrets import SHEETS as ids
         except ImportError:
             ids = {}
-    if secrets.get("data_source") == "local" or not ids:
+    if secrets.get("data_source") == "local":
         return sheets.LocalSource()
+    if not ids:
+        if (config.DATA_DIR / config.FORM).exists():
+            return sheets.LocalSource()
+        raise sheets.SourceError(
+            "No Google Sheets are connected. In the app's Settings > Secrets, add the "
+            "[sheets] and [gcp_service_account] sections (see docs/SETUP.md). If you "
+            "have just saved them and still see this, reboot the app.")
     return sheets.GoogleSource(ids, account)
 
 

@@ -8,8 +8,15 @@ Both sources offer the same three calls:
 import csv
 import io
 import re
+from urllib.request import urlopen
 
+# Imported here rather than at first use: Streamlit runs scripts in parallel threads,
+# and two first-time imports at once can leave a library half loaded.
+import gspread
+import openpyxl  # noqa: F401  (pandas would otherwise import it on the first read)
 import pandas as pd
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2.service_account import Credentials
 
 from . import config
 
@@ -45,40 +52,49 @@ class GoogleSource:
         return f"https://docs.google.com/spreadsheets/d/{self.ids[label]}/edit"
 
     def _credentials(self):
-        from google.oauth2.service_account import Credentials
         return Credentials.from_service_account_info(self.account, scopes=SCOPES)
 
     def read(self, label):
-        sheet_id = self.ids[label]
+        sheet = label.replace('_', ' ')
         try:
-            if not self.account:
-                return _parse_workbook(
-                    f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=xlsx")
-            from google.auth.transport.requests import AuthorizedSession
-            session = AuthorizedSession(self._credentials())
-            base = f"https://www.googleapis.com/drive/v3/files/{sheet_id}"
-            meta = session.get(base, params={"fields": "mimeType",
-                                             "supportsAllDrives": "true"}, timeout=60)
-            meta.raise_for_status()
-            # a native Google Sheet must be exported; an uploaded .xlsx is downloaded
-            if meta.json()["mimeType"] == GOOGLE_SHEET:
-                got = session.get(f"{base}/export", params={"mimeType": XLSX}, timeout=60)
-            else:
-                got = session.get(base, params={"alt": "media",
-                                                "supportsAllDrives": "true"}, timeout=60)
-            got.raise_for_status()
-            return _parse_workbook(io.BytesIO(got.content))
+            content = self._download(label)
         except Exception as e:
             who = (f"shared with {self.account.get('client_email')}" if self.account
                    else 'shared as "anyone with the link can view"')
             raise SourceError(
-                f"Could not open the {label.replace('_', ' ')} sheet. Check that it is "
-                f"{who}. (Technical detail: {type(e).__name__}: {e})") from e
+                f"Could not open the {sheet} sheet. Check that it is {who}. "
+                f"(Technical detail: {type(e).__name__}: {e})") from e
+        try:
+            return _parse_workbook(content)
+        except Exception as e:
+            raise SourceError(
+                f"The {sheet} sheet was downloaded but could not be read. Try again; if "
+                f"it keeps happening, reboot the app. "
+                f"(Technical detail: {type(e).__name__}: {e})") from e
+
+    def _download(self, label):
+        sheet_id = self.ids[label]
+        if not self.account:
+            url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=xlsx"
+            with urlopen(url, timeout=60) as response:
+                return io.BytesIO(response.read())
+        session = AuthorizedSession(self._credentials())
+        base = f"https://www.googleapis.com/drive/v3/files/{sheet_id}"
+        meta = session.get(base, params={"fields": "mimeType",
+                                         "supportsAllDrives": "true"}, timeout=60)
+        meta.raise_for_status()
+        # a native Google Sheet must be exported; an uploaded .xlsx is downloaded
+        if meta.json()["mimeType"] == GOOGLE_SHEET:
+            got = session.get(f"{base}/export", params={"mimeType": XLSX}, timeout=60)
+        else:
+            got = session.get(base, params={"alt": "media",
+                                            "supportsAllDrives": "true"}, timeout=60)
+        got.raise_for_status()
+        return io.BytesIO(got.content)
 
     def write_tab(self, label, tab, rows):
         if not self.can_write:
             raise SourceError("Saving needs a Google service account (see the setup guide).")
-        import gspread
         try:
             book = gspread.authorize(self._credentials()).open_by_key(self.ids[label])
             found = [w for w in book.worksheets() if w.title.lower() == tab.lower()]
