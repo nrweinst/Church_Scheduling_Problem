@@ -1,4 +1,6 @@
-"""PuLP model: assign people to (task, block) shifts from the feasible triples."""
+"""PuLP model: assign people to (task, block) shifts from the feasible triples.
+
+Pairing first: a paired shift is worth more than a covered slot (see config.WEIGHTS)."""
 from collections import defaultdict
 
 import pulp
@@ -7,7 +9,7 @@ from . import config
 
 
 class Model:
-    """Variables and hard constraints shared by every scenario.
+    """Variables, constraints and objective pieces.
 
     x[i]            1 if feasible triple i is worked (one binary per triple)
     short[nt,b]     unfilled slots for need row nt in block b
@@ -18,7 +20,7 @@ class Model:
                     convex load penalty: 2 shifts cost 1, 3 cost 3, 4 cost 6
     """
 
-    def __init__(self, triples, needs, pairs):
+    def __init__(self, triples, needs, pairs, max_in_row):
         self.triples, self.needs, self.pairs = triples, needs, pairs
         self.prob = pulp.LpProblem("church_scheduling", pulp.LpMinimize)
         self.x = {i: pulp.LpVariable(f"x_{i}", cat="Binary") for i in triples.index}
@@ -37,8 +39,8 @@ class Model:
         for key, idx in by_person_block.items():
             self.prob += pulp.lpSum(self.x[i] for i in idx) <= 1, f"one_task_{key}"
 
-        # at most MAX_SHIFTS_IN_ROW consecutive blocks worked
-        n, last = config.MAX_SHIFTS_IN_ROW, max(b for _, b in needs)
+        # at most max_in_row consecutive blocks worked
+        n, last = max_in_row, max(b for _, b in needs)
         for p in triples.person_id.unique():
             for start in range(1, last - n + 1):
                 window = [i for b in range(start, start + n + 1)
@@ -115,34 +117,22 @@ class Model:
     def load_penalty(self):
         return pulp.lpSum(self.extra.values())
 
-    def solve(self, objective, gap_abs=None):
-        self.prob.setObjective(objective)
+    def solve(self):
+        w = config.WEIGHTS
+        self.prob.setObjective(
+            w["w_max"] * self.sum_block_max() + w["w_total"] * self.total_short()
+            - w["w_pair"] * self.paired_shifts()
+            - w["w_variety"] * self.variety_people()
+            + w["w_balance"] * self.load_penalty())
         status = self.prob.solve(pulp.PULP_CBC_CMD(
             msg=False, timeLimit=config.SOLVER_TIME_LIMIT, gapRel=0,
-            gapAbs=gap_abs))
+            gapAbs=0.5))    # within 0.5 of optimal; closing further takes minutes
         if pulp.LpStatus[status] != "Optimal":
             raise RuntimeError(f"solver status: {pulp.LpStatus[status]}")
-        return pulp.value(objective)
 
 
-def solve_scenario(triples, needs, pairs, spec):
-    """Solve one scenario and return the Model with its variables set."""
-    m = Model(triples, needs, pairs)
-    if spec["type"] == "lexicographic":
-        # each stage is fixed (with a tiny tolerance) before the next is optimised
-        stages = [(m.sum_block_max(), "min"), (m.total_short(), "min"),
-                  (m.paired_shifts(), "max"), (m.variety_people(), "max"),
-                  (m.load_penalty(), "min")]
-        for expr, sense in stages:
-            # every stage objective is a whole number, so a gap below 1 is still exact
-            # (and avoids minutes spent proving optimality)
-            best = m.solve(expr if sense == "min" else -expr, gap_abs=0.99)
-            best = best if sense == "min" else -best
-            m.prob += (expr <= best + 1e-6) if sense == "min" else (expr >= best - 1e-6)
-    else:
-        m.solve(spec["w_max"] * m.sum_block_max() + spec["w_total"] * m.total_short()
-                - spec["w_pair"] * m.paired_shifts()
-                - spec["w_variety"] * m.variety_people()
-                + spec["w_balance"] * m.load_penalty(),
-                gap_abs=0.5)    # within 0.5 of optimal; closing further takes minutes
+def solve(triples, needs, pairs, max_in_row):
+    """Build and solve the model; returns it with its variables set."""
+    m = Model(triples, needs, pairs, max_in_row)
+    m.solve()
     return m

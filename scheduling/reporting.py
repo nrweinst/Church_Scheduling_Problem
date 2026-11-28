@@ -1,8 +1,19 @@
-"""Turn a solved Model into CSVs and a one-row metrics summary."""
-import pandas as pd
-import pulp
+"""Turn a solved model into the schedule, the KPIs and the "no match" lists."""
+import io
 
-from . import config
+import pandas as pd
+
+from .triples import task_slots
+
+OPEN = "(open)"
+
+# reasons someone has no shift
+NO_AGE = "Age missing in the form"
+NO_TASK = "No task ticked that is being scheduled"
+NO_TIME = "No time block ticked"
+AGE = "All ticked tasks outside age range"
+AVAILABILITY = "Ticked tasks do not run in their free blocks"
+NO_SPOT = "Eligible, but not given a shift"
 
 
 def extract(model, people_names):
@@ -30,37 +41,171 @@ def extract(model, people_names):
         if n:
             why = "together"
         elif shared == 0:
-            why = "no common feasible task/block"
+            why = "No task and time block that both can do"
         elif works.get(a, 0) == 0 or works.get(b, 0) == 0:
-            why = "one or both not scheduled"
+            why = "One or both have no shift"
         else:
-            why = "scheduled apart (task full / other rules)"
+            why = "Scheduled apart (task full or shift limits)"
         rows.append((a, people_names[a], b, people_names[b], shared, n, why))
     pairs = pd.DataFrame(rows, columns=["person_a", "name_a", "person_b", "name_b",
                                         "common_options", "shifts_together", "status"])
     return assignments, coverage, pairs
 
 
-def metrics(model, assignments, coverage, pairs):
+def kpis(assignments, coverage, pairs):
+    needed = int(coverage.needed.sum())
+    short = int(coverage.shortfall.sum())
+    together = int((pairs.shifts_together > 0).sum())
+    possible = int((pairs.common_options > 0).sum())
     return {
-        "sum_block_max_shortfall": int(round(sum(v.value() for v in model.block_max.values()))),
-        "total_shortfall": int(coverage.shortfall.sum()),
+        "slots_needed": needed,
         "slots_filled": int(coverage.assigned.sum()),
-        "slots_needed": int(coverage.needed.sum()),
+        "total_shortfall": short,
+        "sum_block_max_shortfall": int(coverage.groupby("block").shortfall.max().sum()),
         "people_scheduled": int(assignments.person_id.nunique()),
-        "paired_shifts": int(round(sum(v.value() for v in model.y.values()))),
-        "pairs_together_at_least_once": int((pairs.shifts_together > 0).sum()),
         "pairs_total": len(pairs),
-        "pairs_with_no_common_option": int((pairs.common_options == 0).sum()),
-        "people_with_2plus_disciplines": int(round(sum(v.value() for v in model.variety.values()))),
-        "people_with_3plus_shifts": int((assignments.groupby("person_id").size() >= 3).sum()),
-        "load_penalty": int(round(sum(v.value() for v in model.extra.values()))),
+        "pairs_possible": possible,
+        "pairs_together": together,
+        "paired_shifts": int(pairs.shifts_together.sum()),
+        "pct_pairs": together / len(pairs) if len(pairs) else None,
+        "pct_possible_pairs": together / possible if possible else None,
     }
 
 
-def save(name, assignments, coverage, pairs):
-    out = config.OUTPUT_DIR / name
-    out.mkdir(parents=True, exist_ok=True)
-    assignments.to_csv(out / "assignments.csv", index=False)
-    coverage.to_csv(out / "coverage.csv", index=False)
-    pairs.to_csv(out / "pairs.csv", index=False)
+def _contact(p, suffix=""):
+    age = "" if pd.isna(p.age) else int(p.age) if p.age == int(p.age) else p.age
+    return {f"Name{suffix}": p["name"], f"Age{suffix}": age,
+            f"Email{suffix}": p.email, f"Phone{suffix}": p.phone}
+
+
+def _blocks(blocks):
+    return ", ".join(map(str, sorted(blocks))) or "none"
+
+
+def no_shift_list(people, needs, ages, settings, triples, assignments):
+    """Everyone without a single shift, and why."""
+    slots = task_slots(needs, settings)
+    scheduled = set(assignments.person_id)
+    eligible = set(triples.person_id)
+    rows = []
+    for _, p in people[~people.person_id.isin(scheduled)].iterrows():
+        offered = sorted(t for t in p.tasks if t in slots and t in ages)
+        fits_age = [t for t in offered if ages[t][0] <= p.age <= ages[t][1]]
+        if p.person_id in eligible:
+            reason, detail = NO_SPOT, "The spots they could fill went to others"
+        elif pd.isna(p.age):
+            reason, detail = NO_AGE, ""
+        elif not offered:
+            reason, detail = NO_TASK, ", ".join(sorted(p.tasks))
+        elif not p.form_blocks:
+            reason, detail = NO_TIME, ""
+        elif not fits_age:
+            reason = AGE
+            detail = "; ".join(f"{t} is for ages {ages[t][0]:g}-{ages[t][1]:g}"
+                               for t in offered)
+        else:
+            reason = AVAILABILITY
+            detail = "; ".join(f"{t} runs in blocks {_blocks(slots[t])}" for t in fits_age)
+        rows.append({**_contact(p), "Reason": reason, "Detail": detail,
+                     "Ticked tasks": ", ".join(sorted(p.tasks)),
+                     "Free blocks": _blocks(p.form_blocks)})
+    columns = ["Name", "Age", "Email", "Phone", "Reason", "Detail", "Ticked tasks",
+               "Free blocks"]
+    return (pd.DataFrame(rows, columns=columns)
+            .sort_values(["Reason", "Name"]).reset_index(drop=True))
+
+
+def not_found_list(people, person_ids, suggest):
+    """People whose "Samen met" answer did not lead to any partner."""
+    by_id = people.set_index("person_id", drop=False)
+    rows = [{**_contact(by_id.loc[i]), "They wrote": by_id.loc[i].together_with,
+             "Possibly meant": ", ".join(suggest(i))} for i in person_ids]
+    columns = ["Name", "Age", "Email", "Phone", "They wrote", "Possibly meant"]
+    return pd.DataFrame(rows, columns=columns).sort_values("Name").reset_index(drop=True)
+
+
+def apart_list(people, pairs):
+    """Wanted pairs that never share a shift."""
+    by_id = people.set_index("person_id", drop=False)
+    rows = [{**_contact(by_id.loc[r.person_a], " A"),
+             **_contact(by_id.loc[r.person_b], " B"), "Reason": r.status}
+            for r in pairs[pairs.shifts_together == 0].itertuples()]
+    columns = [f"{c} {s}" for s in "AB" for c in ("Name", "Age", "Email", "Phone")]
+    return (pd.DataFrame(rows, columns=columns + ["Reason"])
+            .sort_values(["Reason", "Name A"]).reset_index(drop=True))
+
+
+def schedule_grid(assignments, needs, block_labels, show_open=False):
+    """Tasks down the side, time blocks across, one volunteer per cell.
+
+    A task takes as many rows as its busiest block; its name is on the first row.
+    """
+    blocks = sorted({b for _, b in needs})
+    tasks = list(dict.fromkeys(t for t, _ in needs))   # order of the needs sheet
+    names = {}
+    for r in assignments.sort_values("name").itertuples():
+        label = r.name if r.task == r.need_task else f"{r.name} ({r.task})"
+        names.setdefault((r.need_task, r.block), []).append(label)
+    rows = []
+    for task in tasks:
+        cells = {}
+        for b in blocks:
+            filled = list(names.get((task, b), []))
+            if show_open:
+                filled += [OPEN] * (needs.get((task, b), 0) - len(filled))
+            cells[b] = filled
+        height = max([len(c) for c in cells.values()] + [1])
+        for i in range(height):
+            rows.append([task if i == 0 else ""]
+                        + [cells[b][i] if i < len(cells[b]) else "" for b in blocks])
+    columns = ["Task"] + [block_labels.get(b, f"BLOK {b}") for b in blocks]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def shortfall_grid(coverage, block_labels):
+    """Open spots per task and block (empty where the task does not run)."""
+    grid = coverage.pivot(index="need_task", columns="block", values="shortfall")
+    grid = grid.reindex(list(dict.fromkeys(coverage.need_task)))
+    grid = grid.rename(columns=lambda b: block_labels.get(b, f"BLOK {b}"))
+    grid = grid.apply(lambda col: col.map(lambda v: "" if pd.isna(v) else str(int(v))))
+    grid.index.name, grid.columns.name = "Task", None
+    return grid.reset_index()
+
+
+# --- exports -----------------------------------------------------------------
+
+def safe(df):
+    """Form answers are free text: stop spreadsheets reading them as formulas."""
+    def clean(v):
+        if not isinstance(v, str):
+            return v
+        v = " ".join(v.split())
+        return "'" + v if v[:1] in ("=", "+", "-", "@") else v
+    return df.apply(lambda col: col.map(clean))
+
+
+def to_tsv(df):
+    """Tab-separated text that pastes into Google Sheets or Excel as cells."""
+    rows = [list(df.columns)] + safe(df).astype(object).fillna("").values.tolist()
+    return "\n".join("\t".join(str(v) for v in row) for row in rows)
+
+
+def to_csv(df):
+    return safe(df).to_csv(index=False).encode("utf-8-sig")  # BOM: Excel shows accents
+
+
+def to_xlsx(sheets):
+    """{sheet name: DataFrame} -> an Excel file, with readable column widths."""
+    from openpyxl.styles import Font
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for name, df in sheets.items():
+            safe(df).to_excel(writer, sheet_name=name[:31], index=False)
+            sheet = writer.sheets[name[:31]]
+            sheet.freeze_panes = "B2"
+            for cells in sheet.columns:
+                width = max(len(str(c.value or "")) for c in cells)
+                sheet.column_dimensions[cells[0].column_letter].width = min(width + 2, 45)
+            for cell in sheet[1]:
+                cell.font = Font(bold=True)
+    return buffer.getvalue()

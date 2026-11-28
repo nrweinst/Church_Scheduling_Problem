@@ -1,65 +1,56 @@
-"""Single entry point: data -> feasible triples -> partner pairs -> solve -> outputs.
+"""Command-line run (the web app is app.py): read the data, solve, write outputs/.
 
-    python run.py                      # use downloaded data if present, run all scenarios
-    python run.py --refresh            # re-download the Google Sheets first
-    python run.py --scenario pairing_first
+    python run.py              # use the CSVs already in data/
+    python run.py --refresh    # re-download the Google Sheets first
 """
 import argparse
-import time
 
-import pandas as pd
+from scheduling import config, inputs, pipeline, reporting, sheets
 
-from scheduling import config, partners, reporting, sheets, triples
-from scheduling.model import solve_scenario
+
+def sheet_ids():
+    try:
+        from scheduling.local_secrets import SHEETS
+    except ImportError:
+        raise SystemExit(
+            "Missing scheduling/local_secrets.py - copy scheduling/local_secrets.example.py "
+            "to scheduling/local_secrets.py and fill in your Google Sheet IDs.") from None
+    return SHEETS
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--refresh", action="store_true", help="re-download the Google Sheets")
-    ap.add_argument("--scenario", choices=["all", *config.SCENARIOS], default="all")
     args = ap.parse_args()
 
-    print("1. Data")
-    if args.refresh or not sheets.raw_data_present():
-        sheets.download_sheets()
-    else:
-        print("  using existing CSVs in data/ (pass --refresh to re-download)")
+    local = sheets.LocalSource()
+    try:
+        if args.refresh or not (config.DATA_DIR / config.FORM).exists():
+            print("Downloading sheets")
+            sheets.download(sheets.GoogleSource(sheet_ids()))
+        result = pipeline.run(inputs.load(local))
+    except (sheets.SourceError, inputs.InputError) as e:
+        raise SystemExit(str(e)) from None
 
-    print("2. Feasible (person, task, block) triples")
-    people, needs = triples.load_people(), triples.load_needs()
-    feasible = triples.build_triples(people, needs)
-    triples.report(people, needs, feasible)
+    for warning in result.warnings():
+        print(f"  warning: {warning}")
 
-    print("3. Partner pairs from 'Samen met'")
-    matches, unmatched = partners.match_partners(people)
-    pairs = partners.partner_pairs(matches)
-    print(f"  {len(pairs)} firm pairs; {matches.needs_review.sum()} matches to review; "
-          f"{len(unmatched)} entries unmatched")
+    out = config.OUTPUT_DIR
+    out.mkdir(exist_ok=True)
+    tables = {"schedule_grid": result.grid(), "assignments": result.assignments,
+              "coverage": result.coverage, "pairs": result.pairs,
+              "no_shift": result.no_shift, "partner_not_found": result.not_found,
+              "pairs_apart": result.apart}
+    for name, table in tables.items():
+        (out / f"{name}.csv").write_bytes(reporting.to_csv(table))
 
-    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    feasible.to_csv(config.PROCESSED_DIR / "feasible_triples.csv", index=False)
-    matches.to_csv(config.PROCESSED_DIR / "partner_matches.csv", index=False)
-    unmatched.to_csv(config.PROCESSED_DIR / "partner_unmatched.csv", index=False)
-
-    print("4. Solve")
-    names = dict(zip(people.person_id, people.name))
-    summary = {}
-    for name, spec in config.SCENARIOS.items():
-        if args.scenario not in ("all", name):
-            continue
-        t0 = time.time()
-        model = solve_scenario(feasible, needs, pairs, spec)
-        a, c, p = reporting.extract(model, names)
-        reporting.save(name, a, c, p)
-        summary[name] = reporting.metrics(model, a, c, p)
-        print(f"  {name}: solved in {time.time() - t0:.1f}s")
-
-    table = pd.DataFrame(summary)
-    config.OUTPUT_DIR.mkdir(exist_ok=True)
-    table.to_csv(config.OUTPUT_DIR / "scenario_comparison.csv")
-    print("\n5. Scenario comparison (details in outputs/)\n")
-    print(table.to_string())
+    for key, value in result.kpis.items():
+        shown = f"{value:.0%}" if isinstance(value, float) else value
+        print(f"  {key:<26}{shown}")
+    print(f"  {'people_without_shift':<26}{len(result.no_shift)}")
+    print(f"  {'partner_not_found':<26}{len(result.not_found)}")
+    print(f"Details in {out}")
 
 
 if __name__ == "__main__":

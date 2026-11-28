@@ -3,3 +3,7 @@ numpy
 pandas
 openpyxl
 rapidfuzz
+streamlit>=1.50
+gspread>=6
+google-auth
+requests

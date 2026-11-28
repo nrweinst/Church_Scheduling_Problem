@@ -3,3 +3,6 @@ __pycache__/
 data/
 outputs/
 scheduling/local_secrets.py
+# web app secrets (sheet IDs and Google key)
+.streamlit/secrets.toml
+*service-account*.json
