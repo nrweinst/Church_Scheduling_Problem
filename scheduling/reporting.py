@@ -20,7 +20,8 @@ NO_SPOT = "Eligible, but not given a shift"
 def extract(model, people_names):
     t = model.triples
     chosen = t[[model.x[i].value() > 0.5 for i in t.index]]
-    assignments = chosen[["person_id", "name", "task", "need_task", "block"]]\
+    chosen = chosen.assign(locked=chosen["locked"] if "locked" in chosen else False)
+    assignments = chosen[["person_id", "name", "task", "need_task", "block", "locked"]]\
         .sort_values(["block", "need_task", "name"]).reset_index(drop=True)
 
     assigned = assignments.groupby(["need_task", "block"]).size()
@@ -161,6 +162,24 @@ def schedule_grid(assignments, needs, block_labels, show_open=False):
                         + [cells[b][i] if i < len(cells[b]) else "" for b in blocks])
     columns = ["Task"] + [block_labels.get(b, f"BLOK {b}") for b in blocks]
     return pd.DataFrame(rows, columns=columns)
+
+
+ROSTER_COLUMNS = ["task", "block", "name", "age", "telephone", "email", "remark"]
+
+
+def roster(assignments, people, block_labels, needs):
+    """One row per shift with contact details, in the order of the needs sheet."""
+    contact = people.set_index("person_id")
+    tasks = {t: i for i, t in enumerate(dict.fromkeys(t for t, _ in needs))}
+    rows = []
+    for r in assignments.itertuples():
+        p = contact.loc[r.person_id]
+        age = "" if pd.isna(p.age) else int(p.age) if p.age == int(p.age) else p.age
+        rows.append((tasks.get(r.need_task, len(tasks)), r.block, r.need_task,
+                     block_labels.get(r.block, f"BLOK {r.block}"), r.name, age, p.phone,
+                     p.email, p.together_with))
+    rows.sort(key=lambda row: (row[1], row[0], row[4]))
+    return pd.DataFrame([row[2:] for row in rows], columns=ROSTER_COLUMNS)
 
 
 def shortfall_grid(coverage, block_labels):

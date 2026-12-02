@@ -18,6 +18,9 @@ NEEDS_TAB = "number of volunteers needed"
 AGES_TAB = "ages per discipline"
 FIXES_TAB = "Pair fixes"
 SETTINGS_TAB = "App settings"
+PUBLISHED_TAB = "Published schedule"   # the schedule people were told about (locked)
+EXTRA_TAB = "Extra volunteers"         # people added by hand, outside the form
+CHANGES_TAB = "Schedule changes"       # cancellations and manual additions since then
 
 # --- partner ("Samen met") matching ---
 MATCH_THRESHOLD = 88   # 0-100 fuzzy score below which a name is not considered mentioned

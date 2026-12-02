@@ -1,6 +1,6 @@
 """Turn raw sheet tabs into clean tables, explaining any problem in plain language."""
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -10,6 +10,10 @@ TASKS_PREFIX = "Ik wil één of meer van de volgende taken"
 BLOCKS_PREFIX = "Ik ben beschikbaar op 25 december"
 
 FIX_COLUMNS = ["Person A", "Person B", "Decision", "Note"]
+PUBLISHED_COLUMNS = ["Name", "Task", "Block", "Planning row", "Time"]
+CHANGE_COLUMNS = ["Name", "Action", "Block", "Task", "Note"]
+EXTRA_COLUMNS = ["Name", "Age", "Phone", "Email", "Tasks", "Blocks", "Together with"]
+CANCEL, ADD = "cancel", "add"
 
 
 class InputError(Exception):
@@ -25,6 +29,9 @@ class Inputs:
     fixes: list            # rows of the 'Pair fixes' tab as dicts
     settings: config.Settings
     warnings: list
+    published: list = field(default_factory=list)   # rows of the 'Published schedule' tab
+    changes: list = field(default_factory=list)     # rows of the 'Schedule changes' tab
+    extra: list = field(default_factory=list)       # rows of the 'Extra volunteers' tab
 
 
 def _text(v):
@@ -185,6 +192,87 @@ def fixes_table(fixes):
     return [FIX_COLUMNS] + [[row.get(c, "") for c in FIX_COLUMNS] for row in fixes]
 
 
+def _rows(tabs, tab, columns, required):
+    """Rows of a tab as dicts keyed by `columns`; [] when the tab is missing or empty."""
+    df = _tab(tabs, tab)
+    if df is None or not len(df):
+        return []
+    header = [_text(v).lower() for v in df.iloc[0]]
+    if not any(header):
+        return []
+    missing = [c for c in required if c.lower() not in header]
+    if missing:
+        raise InputError(f"Tab '{tab}': the first row must contain the headings "
+                         f"{', '.join(columns)}. Missing: {', '.join(missing)}.")
+    rows = []
+    for i in range(1, len(df)):
+        row = {c: (_text(df.iat[i, header.index(c.lower())])
+                   if c.lower() in header else "") for c in columns}
+        if any(row.values()):
+            rows.append(row)
+    return rows
+
+
+def block_number(text):
+    """'3', 'BLOK 3' or 'BLOK 3: 12.00 - 14.00' -> 3; blank -> None."""
+    found = re.search(r"\d+", str(text))
+    return int(found.group()) if found else None
+
+
+def parse_published(tabs):
+    return _rows(tabs, config.PUBLISHED_TAB, PUBLISHED_COLUMNS, ["Name", "Task", "Block"])
+
+
+def published_table(rows):
+    return [PUBLISHED_COLUMNS] + [[str(row.get(c, "")) for c in PUBLISHED_COLUMNS]
+                                  for row in rows]
+
+
+def parse_changes(tabs):
+    return _rows(tabs, config.CHANGES_TAB, CHANGE_COLUMNS, ["Name", "Action"])
+
+
+def changes_table(rows):
+    return [CHANGE_COLUMNS] + [[str(row.get(c, "")) for c in CHANGE_COLUMNS] for row in rows]
+
+
+def parse_extra(tabs):
+    return _rows(tabs, config.EXTRA_TAB, EXTRA_COLUMNS, ["Name"])
+
+
+def extra_table(rows):
+    return [EXTRA_COLUMNS] + [[str(row.get(c, "")) for c in EXTRA_COLUMNS] for row in rows]
+
+
+def add_extra(people, rows, warnings):
+    """Volunteers typed in by hand join the people from the form."""
+    if not rows:
+        return people
+    known = set(people.name.str.lower())
+    added = []
+    for row in rows:
+        name = row["Name"]
+        if not name:
+            continue
+        if name.lower() in known:
+            warnings.append(f"{name} is both in the form answers and in "
+                            f"'{config.EXTRA_TAB}'. Delete one of them.")
+        known.add(name.lower())
+        age = pd.to_numeric(row["Age"].replace(",", "."), errors="coerce")
+        if pd.isna(age):
+            warnings.append(f"{name} ('{config.EXTRA_TAB}'): age is missing or not a "
+                            "number, so they cannot be scheduled by the solver.")
+        added.append({
+            "person_id": len(people) + len(added), "name": name, "age": age,
+            "email": row["Email"].lower(), "phone": row["Phone"],
+            "form_blocks": {int(n) for n in re.findall(r"\d+", row["Blocks"])},
+            "tasks": {t.strip() for t in row["Tasks"].split(",") if t.strip()},
+            "together_with": row["Together with"],
+            "submitted": len(people) + len(added)})
+    return pd.concat([people, pd.DataFrame(added, columns=people.columns)],
+                     ignore_index=True)
+
+
 def _numbers(s):
     return [int(float(n)) for n in re.findall(r"\d+(?:\.\d+)?", s)]
 
@@ -258,6 +346,8 @@ def load(source):
     needs, labels = parse_needs(planning)
     ages = parse_ages(planning)
     settings = parse_settings(planning, warnings)
-    people = parse_form(form, warnings)
+    extra = parse_extra(planning)
+    people = add_extra(parse_form(form, warnings), extra, warnings)
     check_task_names(people, needs, ages, settings, warnings)
-    return Inputs(people, needs, labels, ages, parse_fixes(planning), settings, warnings)
+    return Inputs(people, needs, labels, ages, parse_fixes(planning), settings, warnings,
+                  parse_published(planning), parse_changes(planning), extra)

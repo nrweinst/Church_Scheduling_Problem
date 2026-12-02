@@ -131,8 +131,12 @@ class Model:
             raise RuntimeError(f"solver status: {pulp.LpStatus[status]}")
 
 
-def solve(triples, needs, pairs, max_in_row):
-    """Build and solve the model; returns it with its variables set."""
+def solve(triples, needs, pairs, max_in_row, fixed=()):
+    """Build and solve the model; returns it with its variables set.
+
+    `fixed` are triple indexes that must be worked (the published, locked shifts)."""
     m = Model(triples, needs, pairs, max_in_row)
+    for i in fixed:
+        m.prob += m.x[i] == 1, f"locked_{i}"
     m.solve()
     return m

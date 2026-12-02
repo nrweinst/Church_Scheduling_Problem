@@ -96,6 +96,37 @@ def save_fixes(new_rows=(), replace_all=None):
                 language=None)
 
 
+def save_changes(new_rows=(), replace_all=None):
+    """Save cancellations/additions. New rows are appended to the latest version."""
+    if replace_all is None:
+        try:
+            current = inputs.parse_changes(source.read(config.PLANNING))
+        except (inputs.InputError, sheets.SourceError) as e:
+            st.error(str(e))
+            return
+        replace_all = current + list(new_rows)
+    save_and_update(config.CHANGES_TAB, inputs.changes_table(replace_all),
+                    "Change saved and the suggestions updated.")
+
+
+def save_extra(new_rows=(), replace_all=None):
+    """Save hand-added volunteers. New rows are appended to the latest version."""
+    if replace_all is None:
+        try:
+            current = inputs.parse_extra(source.read(config.PLANNING))
+        except (inputs.InputError, sheets.SourceError) as e:
+            st.error(str(e))
+            return
+        replace_all = current + list(new_rows)
+    save_and_update(config.EXTRA_TAB, inputs.extra_table(replace_all),
+                    "Volunteer saved and the schedule updated.")
+
+
+def publish(r, accepted=None, message="Schedule published."):
+    save_and_update(config.PUBLISHED_TAB, inputs.published_table(r.published_rows(accepted)),
+                    message)
+
+
 def export(df, filename, key):
     """Copy and download buttons for a table."""
     left, right = st.columns([1, 4])
@@ -147,8 +178,7 @@ def schedule(r):
     st.caption("To copy: press the copy icon at the top right of the grey box, click cell "
                "A1 in an empty Google Sheet or Excel tab, and paste.")
     st.code(reporting.to_tsv(grid), language=None, height=220)
-    everything = {"Schedule": grid, "Shifts": r.assignments[["block", "need_task", "task",
-                                                             "name"]],
+    everything = {"Roster": r.roster(), "Schedule": grid,
                   "No shift": r.no_shift, "Partner not found": r.not_found,
                   "Pairs apart": r.apart}
     st.download_button("Download Excel file (schedule and lists)",
@@ -156,6 +186,143 @@ def schedule(r):
                        type="primary")
     st.subheader("Preview")
     st.dataframe(grid, hide_index=True, height=600, column_config=TASK_COLUMN)
+
+
+def changes_tab(r):
+    if not source.can_write:
+        st.warning("Publishing and changes are saved in the planning sheet, which needs a "
+                   "Google service account.")
+        return
+    version = st.session_state.version
+    st.write("**Publish** the schedule once people have been told their shifts. From then on "
+             "those shifts stay fixed. Cancellations and additions below only change the "
+             "spots they free up, and the app **suggests** who could fill them.")
+
+    st.subheader("1. Published schedule")
+    if not r.locked_mode:
+        st.info("Nothing is published yet, so every update builds a new schedule from "
+                "scratch.")
+        if st.button("Publish this schedule", type="primary"):
+            publish(r)
+    else:
+        locked = int(r.assignments.locked.sum())
+        st.write(f"**{locked}** published shifts are fixed. "
+                 f"**{len(r.assignments) - locked}** suggested shifts are not published yet.")
+        with st.expander("Start over with a new published schedule"):
+            st.caption("Replaces the published shifts by the current schedule, including "
+                       "all suggestions.")
+            if st.button("Publish current schedule, suggestions included"):
+                publish(r)
+
+    st.subheader("2. Suggestions")
+    if not r.locked_mode:
+        st.caption("Suggestions appear here once a schedule is published.")
+    else:
+        sug = r.suggestions()
+        if sug.empty:
+            st.success("No suggestions. Everything that can be filled is filled.")
+        else:
+            st.caption("Tick the shifts you accept, then press the button. Until accepted, "
+                       "suggestions can change when you update. The Excel roster also lists "
+                       "them.")
+            edited = st.data_editor(
+                sug, hide_index=True, key=f"suggest_{version}",
+                disabled=[c for c in sug.columns if c != "Accept"],
+                column_config={"Accept": st.column_config.CheckboxColumn(width="small")})
+            picked = edited[edited.Accept]
+            left, right = st.columns(2)
+            if left.button(f"Accept {len(picked)} selected and publish", type="primary",
+                           disabled=picked.empty):
+                publish(r, set(zip(picked.Name, picked.Task, picked.Block)),
+                        "Accepted shifts published.")
+            if right.button("Accept all and publish"):
+                publish(r, None, "All suggestions published.")
+
+    st.subheader("3. Cancel a volunteer")
+    people = sorted(set(r.assignments.name), key=str.lower)
+    with st.form(f"cancel_{version}", border=False):
+        who = st.selectbox("Who cancels?", people, index=None)
+        blocks = st.multiselect("Which time blocks? Leave empty for all of them",
+                                sorted(r.inputs.block_labels),
+                                format_func=lambda b: r.inputs.block_labels[b])
+        note = st.text_input("Note (optional)", key=f"cancel_note_{version}")
+        if st.form_submit_button("Cancel and suggest replacements"):
+            if not who:
+                st.error("Choose a person.")
+            else:
+                save_changes([{"Name": who, "Action": inputs.CANCEL, "Block": str(b),
+                               "Task": "", "Note": note} for b in blocks or [""]])
+
+    st.subheader("4. Add a volunteer to a shift")
+    st.caption("New sign-ups in the form are picked up automatically and may appear under "
+               "suggestions. Use this to place someone yourself.")
+    everyone = sorted(set(r.inputs.people["name"]), key=str.lower)
+    with st.form(f"add_shift_{version}", border=False):
+        a, b, c = st.columns(3)
+        who = a.selectbox("Who?", everyone, index=None)
+        task = b.selectbox("Task", list(dict.fromkeys(t for t, _ in r.inputs.needs)),
+                           index=None)
+        block = c.selectbox("Time block", sorted(r.inputs.block_labels), index=None,
+                            format_func=lambda x: r.inputs.block_labels[x])
+        note = st.text_input("Note (optional)", key=f"add_note_{version}")
+        if st.form_submit_button("Add to this shift"):
+            if not who or not task or block is None:
+                st.error("Choose a person, a task and a time block.")
+            else:
+                save_changes([{"Name": who, "Action": inputs.ADD, "Block": str(block),
+                               "Task": task, "Note": note}])
+
+    st.subheader("5. Add a volunteer who is not in the form")
+    st.caption("For people who did not fill in the form. They are treated like any other "
+               "sign-up: they can be suggested, paired, and appear in the Excel roster. "
+               "Afterwards, place them with the section above or wait for a suggestion.")
+    form_tasks = sorted({t for nt, _ in r.inputs.needs
+                         for t in r.inputs.settings.combined_tasks.get(nt, [nt])})
+    with st.form(f"extra_{version}", border=False, clear_on_submit=True):
+        a, b, c, d = st.columns(4)
+        name = a.text_input("Full name")
+        age = b.text_input("Age")
+        phone = c.text_input("Telephone")
+        email = d.text_input("Email")
+        tasks = st.multiselect("Tasks they can do", form_tasks)
+        blocks = st.multiselect("Time blocks they are available",
+                                sorted(r.inputs.block_labels),
+                                format_func=lambda x: r.inputs.block_labels[x])
+        together = st.text_input("Wants to work with (optional)")
+        if st.form_submit_button("Save volunteer"):
+            if not name.strip() or not age.strip() or not tasks or not blocks:
+                st.error("Name, age, at least one task and one time block are needed.")
+            else:
+                save_extra([{"Name": name.strip(), "Age": age.strip(), "Phone": phone.strip(),
+                             "Email": email.strip(), "Tasks": ", ".join(tasks),
+                             "Blocks": ", ".join(map(str, blocks)),
+                             "Together with": together.strip()}])
+    if r.inputs.extra:
+        st.caption("Saved extra volunteers. To remove one, select its row with the box on "
+                   "the left, press the bin icon, then Save list.")
+        with st.form(f"saved_extra_{version}", border=False):
+            kept = st.data_editor(
+                pd.DataFrame(r.inputs.extra, columns=inputs.EXTRA_COLUMNS),
+                hide_index=True, num_rows="dynamic", key=f"extra_editor_{version}")
+            if st.form_submit_button("Save list"):
+                save_extra(replace_all=[
+                    row for row in kept.fillna("").to_dict("records")
+                    if any(str(v).strip() for v in row.values())])
+
+    st.subheader(f"6. Saved changes ({len(r.inputs.changes)})")
+    if not r.inputs.changes:
+        st.caption("Nothing saved yet.")
+        return
+    st.caption("Changes are applied top to bottom. To undo one, select its row with the box "
+               "on the left, press the bin icon, then Save changes.")
+    with st.form(f"saved_changes_{version}", border=False):
+        saved = st.data_editor(
+            pd.DataFrame(r.inputs.changes, columns=inputs.CHANGE_COLUMNS), hide_index=True,
+            num_rows="dynamic", key=f"changes_editor_{version}")
+        if st.form_submit_button("Save changes"):
+            save_changes(replace_all=[
+                row for row in saved.fillna("").to_dict("records")
+                if any(str(v).strip() for v in row.values())])
 
 
 def no_matches(r):
@@ -346,6 +513,10 @@ def help_text():
 answers, and `{partners.PAIR}`, `{partners.NOT_PAIR}` or `{partners.IGNORE}` (for the
 last one, leave Person B empty). Then press **Update schedule**.
 
+**After people have been told their shifts**: press **Publish** on the **Changes** tab. The
+published shifts then stay fixed. Add cancellations and extra people there and accept the
+suggested replacements.
+
 **Good to know**: the app shows the schedule from the last time you pressed the button and
 forgets it when you close the page, so copy or download it when you are happy with it.
 Updating again can move people around, even if only a little changed.
@@ -390,11 +561,12 @@ if result.warnings():
         for warning in result.warnings():
             st.text(f"• {warning}")
 
-pages = st.tabs(["Overview", "Schedule", "No matches", "Fix pairs", "Help", "Settings"])
-for page, show in zip(pages, [overview, schedule, no_matches, fix_pairs]):
+pages = st.tabs(["Overview", "Schedule", "Changes", "No matches", "Fix pairs", "Help",
+                 "Settings"])
+for page, show in zip(pages, [overview, schedule, changes_tab, no_matches, fix_pairs]):
     with page:
         show(result)
-with pages[4]:
-    help_text()
 with pages[5]:
+    help_text()
+with pages[6]:
     settings_tab(result)
