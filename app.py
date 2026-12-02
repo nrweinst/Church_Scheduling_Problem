@@ -543,7 +543,9 @@ if source.description == "Google Sheets":
                 f"[form answers]({source.url(config.FORM)})")
 else:
     st.caption(f"Reading {source.description}")
-if clicked:
+# build the schedule when the page first opens; after a failure wait for the button
+first_visit = "result" not in st.session_state and "error" not in st.session_state
+if clicked or first_visit:
     update_schedule()
 
 if "flash" in st.session_state:
