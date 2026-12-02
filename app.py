@@ -208,11 +208,16 @@ def changes_tab(r):
         locked = int(r.assignments.locked.sum())
         st.write(f"**{locked}** published shifts are fixed. "
                  f"**{len(r.assignments) - locked}** suggested shifts are not published yet.")
-        with st.expander("Start over with a new published schedule"):
+        with st.expander("Start over or unpublish"):
             st.caption("Replaces the published shifts by the current schedule, including "
                        "all suggestions.")
             if st.button("Publish current schedule, suggestions included"):
                 publish(r)
+            st.caption("Or remove the published schedule: nothing stays fixed and the next "
+                       "update builds a new schedule from scratch. Saved changes are kept.")
+            if st.button("Unpublish"):
+                save_and_update(config.PUBLISHED_TAB, inputs.published_table([]),
+                                "Schedule unpublished.")
 
     st.subheader("2. Suggestions")
     if not r.locked_mode:
