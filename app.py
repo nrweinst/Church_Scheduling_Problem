@@ -294,6 +294,7 @@ def changes_tab(r):
                                 sorted(r.inputs.block_labels),
                                 format_func=lambda x: r.inputs.block_labels[x])
         together = st.text_input("Wants to work with (optional)")
+        remarks = st.text_input("Remarks (optional)")
         if st.form_submit_button("Save volunteer"):
             if not name.strip() or not age.strip() or not tasks or not blocks:
                 st.error("Name, age, at least one task and one time block are needed.")
@@ -301,7 +302,8 @@ def changes_tab(r):
                 save_extra([{"Name": name.strip(), "Age": age.strip(), "Phone": phone.strip(),
                              "Email": email.strip(), "Tasks": ", ".join(tasks),
                              "Blocks": ", ".join(map(str, blocks)),
-                             "Together with": together.strip()}])
+                             "Together with": together.strip(),
+                             "Remarks": remarks.strip()}])
     if r.inputs.extra:
         st.caption("Saved extra volunteers. To remove one, select its row with the box on "
                    "the left, press the bin icon, then Save list.")

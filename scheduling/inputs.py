@@ -12,7 +12,8 @@ BLOCKS_PREFIX = "Ik ben beschikbaar op 25 december"
 FIX_COLUMNS = ["Person A", "Person B", "Decision", "Note"]
 PUBLISHED_COLUMNS = ["Name", "Task", "Block", "Planning row", "Time"]
 CHANGE_COLUMNS = ["Name", "Action", "Block", "Task", "Note"]
-EXTRA_COLUMNS = ["Name", "Age", "Phone", "Email", "Tasks", "Blocks", "Together with"]
+EXTRA_COLUMNS = ["Name", "Age", "Phone", "Email", "Tasks", "Blocks", "Together with",
+                 "Remarks"]
 CANCEL, ADD = "cancel", "add"
 
 
@@ -154,6 +155,7 @@ def parse_form(tabs, warnings):
         # free text where people name who they want to work with (two columns)
         "together_with": (col("Samen met") + " "
                           + col("Samen met 2", optional=True)).str.strip(),
+        "remarks": col("Ruimte voor opmerkingen", optional=True),
         "submitted": f.index,  # sheet row order = submission order
     })
     if people.empty:
@@ -267,7 +269,7 @@ def add_extra(people, rows, warnings):
             "email": row["Email"].lower(), "phone": row["Phone"],
             "form_blocks": {int(n) for n in re.findall(r"\d+", row["Blocks"])},
             "tasks": {t.strip() for t in row["Tasks"].split(",") if t.strip()},
-            "together_with": row["Together with"],
+            "together_with": row["Together with"], "remarks": row["Remarks"],
             "submitted": len(people) + len(added)})
     return pd.concat([people, pd.DataFrame(added, columns=people.columns)],
                      ignore_index=True)

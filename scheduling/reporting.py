@@ -164,7 +164,8 @@ def schedule_grid(assignments, needs, block_labels, show_open=False):
     return pd.DataFrame(rows, columns=columns)
 
 
-ROSTER_COLUMNS = ["task", "block", "name", "age", "telephone", "email", "remark"]
+ROSTER_COLUMNS = ["task", "block", "name", "age", "telephone", "email", "samen met",
+                  "ruimte voor opmerkingen"]
 
 
 def roster(assignments, people, block_labels, needs):
@@ -177,7 +178,7 @@ def roster(assignments, people, block_labels, needs):
         age = "" if pd.isna(p.age) else int(p.age) if p.age == int(p.age) else p.age
         rows.append((tasks.get(r.need_task, len(tasks)), r.block, r.need_task,
                      block_labels.get(r.block, f"BLOK {r.block}"), r.name, age, p.phone,
-                     p.email, p.together_with))
+                     p.email, p.together_with, p.remarks))
     rows.sort(key=lambda row: (row[1], row[0], row[4]))
     return pd.DataFrame([row[2:] for row in rows], columns=ROSTER_COLUMNS)
 
